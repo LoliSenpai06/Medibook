@@ -1,14 +1,20 @@
 import 'package:flutter/material.dart';
 
+/// Application entry point for MediBook (NTC Clinic Appointment System).
 void main() {
   runApp(const MediBookApp());
 }
 
+/// Primary brand color representing the National Teachers College (NTC).
 const Color ntcBlue = Color(0xFF1565C0);
+
+/// Maximum number of regular online tickets issued per service per day.
 const int dailyTicketLimit = 16;
 
+/// Defines the two user roles supported by the application.
 enum UserRole { student, staff }
 
+/// Tracks the lifecycle state of each clinic appointment ticket.
 enum AppointmentStatus {
   pending,
   confirmed,
@@ -17,6 +23,7 @@ enum AppointmentStatus {
   cancelled,
 }
 
+/// Represents a specialized medical service offered by the NTC Clinic.
 class ClinicService {
   const ClinicService({
     required this.doctor,
@@ -27,10 +34,13 @@ class ClinicService {
   final String doctor;
   final String office;
 
-  // DateTime weekdays: Monday = 1, Sunday = 7.
+  /// Active clinic days using DateTime constants (Monday = 1, Sunday = 7).
   final Set<int> weekdays;
 }
 
+/// Configuration map defining NTC Clinic services, assigned doctors, rooms, and operating days:
+/// - General Checkup: Monday through Saturday
+/// - Dental: Monday, Wednesday, and Friday only
 const Map<String, ClinicService> services = {
   'General Checkup': ClinicService(
     doctor: 'Dr. A. Santos',
@@ -55,6 +65,7 @@ const Map<String, ClinicService> services = {
   ),
 };
 
+/// Data model representing a student's booked or walk-in clinic ticket.
 class Appointment {
   Appointment({
     required this.id,
@@ -77,9 +88,12 @@ class Appointment {
   final bool isWalkIn;
   AppointmentStatus status = AppointmentStatus.pending;
 
+  /// Formats regular tickets as `1–16` and manual walk-in overrides as `W-1`, `W-2`, etc.
   String get displayTicket => isWalkIn ? 'W-$ticketNumber' : '$ticketNumber';
 }
 
+/// Central reactive state store (`ChangeNotifier`) managing authentication,
+/// slot generation, independent 16-ticket daily limits, walk-ins, and ticket statuses.
 class MediBookStore extends ChangeNotifier {
   String? userName;
   String? course;
@@ -88,8 +102,10 @@ class MediBookStore extends ChangeNotifier {
 
   final List<Appointment> _appointments = [];
 
+  /// Exposes an unmodifiable view of all booked and walk-in appointments.
   List<Appointment> get appointments => List.unmodifiable(_appointments);
 
+  /// Authenticates an NTC student and updates active session state.
   void loginStudent({
     required String name,
     required String studentCourse,
@@ -102,6 +118,7 @@ class MediBookStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Authenticates an NTC clinic staff member and updates active session state.
   void loginStaff(String name) {
     userName = name.trim();
     course = null;
@@ -110,6 +127,7 @@ class MediBookStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Clears the current user session and returns to the login screen.
   void logout() {
     userName = null;
     course = null;
@@ -119,7 +137,8 @@ class MediBookStore extends ChangeNotifier {
   }
 
   /// Counts how many regular (1–16) tickets were issued for a specific service on a date.
-  /// Tickets remain counted even if completed, no-show, or cancelled, and reset the next day.
+  /// Tickets remain counted for that day even if completed, no-show, or cancelled,
+  /// and automatically reset to 0 on the next calendar day.
   int ticketsIssuedOnDate(DateTime date, String service) {
     return _appointments
         .where((a) =>
@@ -129,20 +148,22 @@ class MediBookStore extends ChangeNotifier {
         .length;
   }
 
-  /// Counts walk-in override tickets issued on a given date across all services.
+  /// Counts manual walk-in override tickets issued on a given date across all services.
   int walkInsOnDate(DateTime date) {
     return _appointments
         .where((a) => a.isWalkIn && _sameDay(a.dateTime, date))
         .length;
   }
 
-  /// Counts total booked/walk-in students for a specific service on a given date.
+  /// Counts total booked and walk-in students for a specific service on a given date.
   int countByServiceAndDate(String service, DateTime date) {
     return _appointments
         .where((a) => a.service == service && _sameDay(a.dateTime, date))
         .length;
   }
 
+  /// Generates all available 30-minute appointment slots between 9:00 AM and 3:30 PM
+  /// for a given service and date, enforcing clinic weekdays and the 16-ticket quota.
   List<DateTime> availableSlots(String service, DateTime date) {
     final serviceInfo = services[service];
     if (serviceInfo == null || !serviceInfo.weekdays.contains(date.weekday)) {
@@ -153,10 +174,9 @@ class MediBookStore extends ChangeNotifier {
       return [];
     }
 
-    // Slots run every 30 minutes from 9:00 a.m. through 3:30 p.m.
-    // The last appointment ends by the 4:00 p.m. closing time.
     final slots = <DateTime>[];
 
+    // Iterate in 30-minute increments from 9:00 AM (540 mins) to 3:30 PM (930 mins).
     for (var minutesAfterMidnight = 9 * 60;
         minutesAfterMidnight < 16 * 60;
         minutesAfterMidnight += 30) {
@@ -176,10 +196,12 @@ class MediBookStore extends ChangeNotifier {
     return slots;
   }
 
+  /// Checks whether a specific 30-minute time slot is open, unbooked, and in the future.
   bool _isSlotAvailable(String service, DateTime slot) {
     if (ticketsIssuedOnDate(slot, service) >= dailyTicketLimit) return false;
 
-    // A cancelled ticket frees its time slot, though its ticket number remains used for that day.
+    // A cancelled ticket frees its 30-minute time slot for another student,
+    // while its original ticket number remains counted toward the daily quota.
     final isTaken = _appointments.any(
       (appointment) =>
           !appointment.isWalkIn &&
@@ -188,12 +210,12 @@ class MediBookStore extends ChangeNotifier {
           appointment.status != AppointmentStatus.cancelled,
     );
 
-    // Do not offer times that have already passed today.
     final isInPast = slot.isBefore(DateTime.now());
 
     return !isTaken && !isInPast;
   }
 
+  /// Finds the earliest upcoming clinic date (within 30 days) with available slots.
   DateTime? firstAvailableDate(String service) {
     final today = _dateOnly(DateTime.now());
 
@@ -205,6 +227,7 @@ class MediBookStore extends ChangeNotifier {
     return null;
   }
 
+  /// Finds the earliest available 30-minute appointment DateTime for a service.
   DateTime? nextAvailableSlot(String service) {
     final today = _dateOnly(DateTime.now());
 
@@ -217,6 +240,8 @@ class MediBookStore extends ChangeNotifier {
     return null;
   }
 
+  /// Validates student details, enforces the independent 16-ticket limit per service,
+  /// and creates a numbered ticket (`1–16`). Returns an error message string if invalid.
   String? bookAppointment({
     required String studentName,
     required String studentCourse,
@@ -257,6 +282,8 @@ class MediBookStore extends ChangeNotifier {
     return null;
   }
 
+  /// Allows clinic staff to add either an Immediate Walk-in override (`W-1`, bypassing
+  /// full slots and the 16-ticket cap) or assign the next regular 30-minute slot.
   String? addStaffTicket({
     required String studentName,
     required String service,
@@ -304,6 +331,8 @@ class MediBookStore extends ChangeNotifier {
     );
   }
 
+  /// Updates an active ticket's status (`completed`, `noShow`, or `cancelled`),
+  /// automatically moving it from the Active Queue to the Daily History log.
   bool updateStatus(String appointmentId, AppointmentStatus status) {
     final index = _appointments.indexWhere(
       (appointment) => appointment.id == appointmentId,
@@ -323,18 +352,23 @@ class MediBookStore extends ChangeNotifier {
   }
 }
 
+/// Global singleton instance of [MediBookStore] shared across all screens.
 final MediBookStore store = MediBookStore();
 
+/// Strips time components from a [DateTime] for calendar-day comparisons.
 DateTime _dateOnly(DateTime date) => DateTime(date.year, date.month, date.day);
 
+/// Returns `true` if two [DateTime] values fall on the exact same calendar day.
 bool _sameDay(DateTime first, DateTime second) =>
     first.year == second.year &&
     first.month == second.month &&
     first.day == second.day;
 
+/// Formats a [DateTime] as `M/D/YYYY`.
 String _formatDate(DateTime date) =>
     '${date.month}/${date.day}/${date.year}';
 
+/// Formats a [DateTime] into 12-hour `HH:MM AM/PM` format.
 String _formatTime(DateTime date) {
   final hour = date.hour % 12 == 0 ? 12 : date.hour % 12;
   final minute = date.minute.toString().padLeft(2, '0');
@@ -342,6 +376,7 @@ String _formatTime(DateTime date) {
   return '$hour:$minute $period';
 }
 
+/// Converts a `DateTime.weekday` integer (1–7) into its full English name.
 String _weekdayName(int weekday) {
   const names = {
     DateTime.monday: 'Monday',
@@ -355,6 +390,7 @@ String _weekdayName(int weekday) {
   return names[weekday] ?? '';
 }
 
+/// Returns a human-readable label for each [AppointmentStatus].
 String _statusLabel(AppointmentStatus status) {
   switch (status) {
     case AppointmentStatus.pending:
@@ -370,8 +406,8 @@ String _statusLabel(AppointmentStatus status) {
   }
 }
 
-/// Shows a SnackBar message that automatically disappears after 1.5 seconds
-/// and clears any existing snackbar so notifications never stack or stay stuck.
+/// Centralized feedback and error handler that displays a floating SnackBar
+/// for 1.5 seconds and clears any previous banner so alerts never stack or linger.
 void _showAutoSnackBar(
   BuildContext context,
   String message, {
@@ -390,6 +426,7 @@ void _showAutoSnackBar(
   );
 }
 
+/// Root application widget listening to [MediBookStore] for role-based routing.
 class MediBookApp extends StatelessWidget {
   const MediBookApp({super.key});
 
@@ -412,6 +449,8 @@ class MediBookApp extends StatelessWidget {
   }
 }
 
+/// Authentication screen supporting Student login and Clinic Staff login
+/// with form field validation and an animated NTC blue gradient background.
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
 
@@ -438,6 +477,7 @@ class _LoginScreenState extends State<LoginScreen> {
     super.dispose();
   }
 
+  /// Validates inputs and routes either to the Student or Clinic Staff portal.
   void _login() {
     if (!_formKey.currentState!.validate()) return;
 
@@ -450,7 +490,7 @@ class _LoginScreenState extends State<LoginScreen> {
       return;
     }
 
-    // Demo staff credentials. Replace with real authentication if required.
+    // Prototype staff credentials check with 1.5-second auto-dismiss error alert.
     if (_username.text.trim() != 'staff' || _password.text != '1234') {
       _showAutoSnackBar(
         context,
@@ -615,6 +655,8 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 }
 
+/// Primary navigation shell that renders role-appropriate screens and a
+/// Material 3 bottom [NavigationBar] (2 tabs for Students, 3 tabs for Staff).
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
 
@@ -687,6 +729,8 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 }
 
+/// Student appointment booking screen allowing selection of clinic service,
+/// date, and an open 30-minute time slot while displaying remaining daily tickets.
 class BookingScreen extends StatefulWidget {
   const BookingScreen({super.key});
 
@@ -706,6 +750,7 @@ class _BookingScreenState extends State<BookingScreen> {
         store.firstAvailableDate(_selectedService) ?? _dateOnly(DateTime.now());
   }
 
+  /// Opens a calendar date picker restricted to the next 30 days.
   Future<void> _pickDate() async {
     final today = _dateOnly(DateTime.now());
     final picked = await showDatePicker(
@@ -723,6 +768,7 @@ class _BookingScreenState extends State<BookingScreen> {
     }
   }
 
+  /// Validates slot selection and books the ticket in [MediBookStore].
   void _submitBooking() {
     if (_selectedSlot == null) {
       _showAutoSnackBar(
@@ -843,6 +889,8 @@ class _BookingScreenState extends State<BookingScreen> {
   }
 }
 
+/// Displays all tickets booked by the currently logged-in student and allows
+/// cancelling pending/confirmed appointments.
 class StudentTicketsScreen extends StatelessWidget {
   const StudentTicketsScreen({super.key});
 
@@ -896,6 +944,8 @@ class StudentTicketsScreen extends StatelessWidget {
   }
 }
 
+/// Clinic staff dashboard for managing the active daily queue, viewing service
+/// counters, issuing walk-in overrides (`W-1`), and updating ticket outcomes.
 class StaffDashboard extends StatefulWidget {
   const StaffDashboard({super.key});
 
@@ -907,6 +957,7 @@ class _StaffDashboardState extends State<StaffDashboard> {
   DateTime _selectedDate = _dateOnly(DateTime.now());
   String _serviceFilter = 'All';
 
+  /// Opens a date picker allowing staff to inspect queues across dates.
   Future<void> _pickDate() async {
     final today = _dateOnly(DateTime.now());
     final picked = await showDatePicker(
@@ -921,6 +972,8 @@ class _StaffDashboardState extends State<StaffDashboard> {
     }
   }
 
+  /// Opens a modal dialog for issuing either an Immediate Walk-in (`W-1`)
+  /// or a scheduled slot ticket, safely disposing controllers after animation.
   Future<void> _addTicket(BuildContext context) async {
     final nameController = TextEditingController();
     String selectedService = services.keys.first;
@@ -1027,7 +1080,8 @@ class _StaffDashboardState extends State<StaffDashboard> {
       _showAutoSnackBar(this.context, 'Ticket added to the queue.');
     }
 
-    // Wait for the dialog closing animation to finish before disposing
+    // Delay disposal until the dialog's closing transition finishes to prevent
+    // `_dependents.isEmpty` assertion errors.
     Future.delayed(const Duration(milliseconds: 300), nameController.dispose);
   }
 
@@ -1038,7 +1092,7 @@ class _StaffDashboardState extends State<StaffDashboard> {
     final dentalCount = store.ticketsIssuedOnDate(_selectedDate, 'Dental');
     final walkInCount = store.walkInsOnDate(_selectedDate);
 
-    // Active Queue only displays Pending or Confirmed tickets for the selected date
+    // Filter active queue to show only Pending or Confirmed tickets for the chosen date.
     final activeTickets = store.appointments.where((t) {
       final isSameDate = _sameDay(t.dateTime, _selectedDate);
       final isActive = t.status == AppointmentStatus.pending ||
@@ -1178,6 +1232,8 @@ class _StaffDashboardState extends State<StaffDashboard> {
   }
 }
 
+/// Admin history log displaying all completed, missed (`noShow`), and cancelled
+/// tickets for a selected date, along with daily service totals.
 class StaffHistoryScreen extends StatefulWidget {
   const StaffHistoryScreen({super.key});
 
@@ -1189,6 +1245,7 @@ class _StaffHistoryScreenState extends State<StaffHistoryScreen> {
   DateTime _selectedDate = _dateOnly(DateTime.now());
   String _serviceFilter = 'All';
 
+  /// Opens a date picker allowing staff to review past or upcoming date logs.
   Future<void> _pickDate() async {
     final today = _dateOnly(DateTime.now());
     final picked = await showDatePicker(
@@ -1213,7 +1270,7 @@ class _StaffHistoryScreenState extends State<StaffHistoryScreen> {
         allOnDate.where((t) => t.service == 'General Checkup').length;
     final dentalTotal = allOnDate.where((t) => t.service == 'Dental').length;
 
-    // History shows Completed, Did Not Show, and Cancelled tickets for the selected date
+    // Filter for finalized tickets (Completed, Did Not Show, or Cancelled).
     final historyTickets = allOnDate.where((t) {
       final isDone = t.status == AppointmentStatus.completed ||
           t.status == AppointmentStatus.noShow ||
@@ -1299,6 +1356,7 @@ class _StaffHistoryScreenState extends State<StaffHistoryScreen> {
   }
 }
 
+/// Compact summary badge displaying daily metric totals on Staff screens.
 class _StatBadge extends StatelessWidget {
   const _StatBadge({required this.label, required this.value});
 
@@ -1326,6 +1384,8 @@ class _StatBadge extends StatelessWidget {
   }
 }
 
+/// Reference screen displaying NTC Clinic operating hours, doctor assignments,
+/// office locations, and weekly availability schedules.
 class StaffScheduleScreen extends StatelessWidget {
   const StaffScheduleScreen({super.key});
 
@@ -1381,6 +1441,8 @@ class StaffScheduleScreen extends StatelessWidget {
   }
 }
 
+/// Reusable card widget rendering a student's digital queue ticket (`1–16` in blue
+/// or `W-1` walk-in override in deep orange) with optional action buttons.
 class TicketCard extends StatelessWidget {
   const TicketCard({
     required this.ticket,
@@ -1453,6 +1515,7 @@ class TicketCard extends StatelessWidget {
   }
 }
 
+/// Interactive card wrapper that smoothly elevates on pointer hover for desktop/web.
 class _HoverCard extends StatefulWidget {
   const _HoverCard({required this.child});
 
