@@ -35,12 +35,23 @@ const Map<String, ClinicService> services = {
   'General Checkup': ClinicService(
     doctor: 'Dr. A. Santos',
     office: 'Clinic Office 1',
-    weekdays: {DateTime.monday, DateTime.wednesday, DateTime.friday},
+    weekdays: {
+      DateTime.monday,
+      DateTime.tuesday,
+      DateTime.wednesday,
+      DateTime.thursday,
+      DateTime.friday,
+      DateTime.saturday,
+    },
   ),
   'Dental': ClinicService(
     doctor: 'Dr. B. Reyes',
     office: 'Clinic Office 2',
-    weekdays: {DateTime.tuesday, DateTime.thursday},
+    weekdays: {
+      DateTime.monday,
+      DateTime.wednesday,
+      DateTime.friday,
+    },
   ),
 };
 
@@ -53,6 +64,7 @@ class Appointment {
     required this.yearLevel,
     required this.service,
     required this.dateTime,
+    this.isWalkIn = false,
   });
 
   final String id;
@@ -62,7 +74,10 @@ class Appointment {
   final String yearLevel;
   final String service;
   final DateTime dateTime;
+  final bool isWalkIn;
   AppointmentStatus status = AppointmentStatus.pending;
+
+  String get displayTicket => isWalkIn ? 'W-$ticketNumber' : '$ticketNumber';
 }
 
 class MediBookStore extends ChangeNotifier {
@@ -103,9 +118,38 @@ class MediBookStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Counts how many regular (1–16) tickets were issued for a specific service on a date.
+  /// Tickets remain counted even if completed, no-show, or cancelled, and reset the next day.
+  int ticketsIssuedOnDate(DateTime date, String service) {
+    return _appointments
+        .where((a) =>
+            !a.isWalkIn &&
+            a.service == service &&
+            _sameDay(a.dateTime, date))
+        .length;
+  }
+
+  /// Counts walk-in override tickets issued on a given date across all services.
+  int walkInsOnDate(DateTime date) {
+    return _appointments
+        .where((a) => a.isWalkIn && _sameDay(a.dateTime, date))
+        .length;
+  }
+
+  /// Counts total booked/walk-in students for a specific service on a given date.
+  int countByServiceAndDate(String service, DateTime date) {
+    return _appointments
+        .where((a) => a.service == service && _sameDay(a.dateTime, date))
+        .length;
+  }
+
   List<DateTime> availableSlots(String service, DateTime date) {
     final serviceInfo = services[service];
     if (serviceInfo == null || !serviceInfo.weekdays.contains(date.weekday)) {
+      return [];
+    }
+
+    if (ticketsIssuedOnDate(date, service) >= dailyTicketLimit) {
       return [];
     }
 
@@ -133,15 +177,12 @@ class MediBookStore extends ChangeNotifier {
   }
 
   bool _isSlotAvailable(String service, DateTime slot) {
-    final dayCount = _appointments
-        .where((appointment) => _sameDay(appointment.dateTime, slot))
-        .length;
+    if (ticketsIssuedOnDate(slot, service) >= dailyTicketLimit) return false;
 
-    if (dayCount >= dailyTicketLimit) return false;
-
-    // A cancelled ticket frees its time slot.
+    // A cancelled ticket frees its time slot, though its ticket number remains used for that day.
     final isTaken = _appointments.any(
       (appointment) =>
+          !appointment.isWalkIn &&
           appointment.service == service &&
           appointment.dateTime == slot &&
           appointment.status != AppointmentStatus.cancelled,
@@ -189,18 +230,16 @@ class MediBookStore extends ChangeNotifier {
       return 'Student name, course, and year level are required.';
     }
 
+    final issuedToday = ticketsIssuedOnDate(slot, service);
+    if (issuedToday >= dailyTicketLimit) {
+      return 'All 16 $service tickets for this date have already been used.';
+    }
+
     if (!_isSlotAvailable(service, slot)) {
       return 'That time is no longer available. Please choose another.';
     }
 
-    final ticketNumber = _appointments
-            .where((appointment) => _sameDay(appointment.dateTime, slot))
-            .length +
-        1;
-
-    if (ticketNumber > dailyTicketLimit) {
-      return 'The clinic has reached its 16-ticket daily limit.';
-    }
+    final ticketNumber = issuedToday + 1;
 
     _appointments.add(
       Appointment(
@@ -221,12 +260,39 @@ class MediBookStore extends ChangeNotifier {
   String? addStaffTicket({
     required String studentName,
     required String service,
+    required bool immediateWalkIn,
   }) {
     if (studentName.trim().isEmpty) return 'Enter the student’s name.';
 
+    if (immediateWalkIn) {
+      final now = DateTime.now();
+      final serviceInfo = services[service];
+      if (serviceInfo != null && !serviceInfo.weekdays.contains(now.weekday)) {
+        return '$service is not scheduled on ${_weekdayName(now.weekday)}.';
+      }
+
+      final walkInNumber = walkInsOnDate(now) + 1;
+
+      _appointments.add(
+        Appointment(
+          id: DateTime.now().microsecondsSinceEpoch.toString(),
+          ticketNumber: walkInNumber,
+          studentName: studentName.trim(),
+          course: 'Walk-in',
+          yearLevel: '-',
+          service: service,
+          dateTime: now,
+          isWalkIn: true,
+        ),
+      );
+
+      notifyListeners();
+      return null;
+    }
+
     final slot = nextAvailableSlot(service);
     if (slot == null) {
-      return 'No available times were found in the next 30 days.';
+      return 'No regular slots left. Switch ON "Immediate Walk-in" to override.';
     }
 
     return bookAppointment(
@@ -276,6 +342,19 @@ String _formatTime(DateTime date) {
   return '$hour:$minute $period';
 }
 
+String _weekdayName(int weekday) {
+  const names = {
+    DateTime.monday: 'Monday',
+    DateTime.tuesday: 'Tuesday',
+    DateTime.wednesday: 'Wednesday',
+    DateTime.thursday: 'Thursday',
+    DateTime.friday: 'Friday',
+    DateTime.saturday: 'Saturday',
+    DateTime.sunday: 'Sunday',
+  };
+  return names[weekday] ?? '';
+}
+
 String _statusLabel(AppointmentStatus status) {
   switch (status) {
     case AppointmentStatus.pending:
@@ -291,6 +370,26 @@ String _statusLabel(AppointmentStatus status) {
   }
 }
 
+/// Shows a SnackBar message that automatically disappears after 1.5 seconds
+/// and clears any existing snackbar so notifications never stack or stay stuck.
+void _showAutoSnackBar(
+  BuildContext context,
+  String message, {
+  bool isError = false,
+}) {
+  if (!context.mounted) return;
+  final messenger = ScaffoldMessenger.of(context);
+  messenger.hideCurrentSnackBar();
+  messenger.showSnackBar(
+    SnackBar(
+      content: Text(message),
+      duration: const Duration(milliseconds: 1500),
+      behavior: SnackBarBehavior.floating,
+      backgroundColor: isError ? Colors.red.shade700 : null,
+    ),
+  );
+}
+
 class MediBookApp extends StatelessWidget {
   const MediBookApp({super.key});
 
@@ -301,7 +400,7 @@ class MediBookApp extends StatelessWidget {
       builder: (context, _) {
         return MaterialApp(
           debugShowCheckedModeBanner: false,
-          title: 'MediBook',
+          title: 'MediBook - NTC Clinic',
           theme: ThemeData(
             colorScheme: ColorScheme.fromSeed(seedColor: ntcBlue),
             useMaterial3: true,
@@ -353,10 +452,10 @@ class _LoginScreenState extends State<LoginScreen> {
 
     // Demo staff credentials. Replace with real authentication if required.
     if (_username.text.trim() != 'staff' || _password.text != '1234') {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Demo staff login: username staff, password 1234.'),
-        ),
+      _showAutoSnackBar(
+        context,
+        'Demo staff login: username staff, password 1234.',
+        isError: true,
       );
       return;
     }
@@ -412,6 +511,11 @@ class _LoginScreenState extends State<LoginScreen> {
                           textAlign: TextAlign.center,
                           style: Theme.of(context).textTheme.headlineMedium,
                         ),
+                        const Text(
+                          'NTC Clinic Appointment System',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(color: Colors.black54),
+                        ),
                         const SizedBox(height: 20),
                         DropdownButtonFormField<UserRole>(
                           value: _role,
@@ -438,13 +542,13 @@ class _LoginScreenState extends State<LoginScreen> {
                           controller: _username,
                           decoration: InputDecoration(
                             labelText: _role == UserRole.student
-                                ? 'Student username'
+                                ? 'Student name'
                                 : 'Staff username',
                             border: const OutlineInputBorder(),
                           ),
                           validator: (value) =>
                               value == null || value.trim().isEmpty
-                                  ? 'Enter a username.'
+                                  ? 'Enter a name.'
                                   : null,
                         ),
                         if (_role == UserRole.student) ...[
@@ -525,11 +629,18 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget build(BuildContext context) {
     final isStaff = store.role == UserRole.staff;
     final pages = isStaff
-        ? const [StaffDashboard(), StaffScheduleScreen()]
-        : const [BookingScreen(), StudentTicketsScreen()];
+        ? const [
+            StaffDashboard(),
+            StaffHistoryScreen(),
+            StaffScheduleScreen(),
+          ]
+        : const [
+            BookingScreen(),
+            StudentTicketsScreen(),
+          ];
     final labels = isStaff
-        ? const ['Staff Dashboard', 'Schedules']
-        : const ['Book', 'My Tickets'];
+        ? const ['Active Queue', 'Daily History', 'Schedules']
+        : const ['Book Appointment', 'My Tickets'];
 
     return Scaffold(
       appBar: AppBar(
@@ -550,7 +661,11 @@ class _HomeScreenState extends State<HomeScreen> {
             ? const [
                 NavigationDestination(
                   icon: Icon(Icons.dashboard),
-                  label: 'Dashboard',
+                  label: 'Queue',
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.history),
+                  label: 'History',
                 ),
                 NavigationDestination(
                   icon: Icon(Icons.schedule),
@@ -610,8 +725,10 @@ class _BookingScreenState extends State<BookingScreen> {
 
   void _submitBooking() {
     if (_selectedSlot == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Select an available time first.')),
+      _showAutoSnackBar(
+        context,
+        'Select an available time first.',
+        isError: true,
       );
       return;
     }
@@ -625,23 +742,22 @@ class _BookingScreenState extends State<BookingScreen> {
     );
 
     if (error != null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(error)),
-      );
+      _showAutoSnackBar(context, error, isError: true);
       setState(() => _selectedSlot = null);
       return;
     }
 
     setState(() => _selectedSlot = null);
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Your ticket has been booked.')),
-    );
+    _showAutoSnackBar(context, 'Your ticket has been booked.');
   }
 
   @override
   Widget build(BuildContext context) {
     final slots = store.availableSlots(_selectedService, _selectedDate);
     final serviceInfo = services[_selectedService]!;
+    final usedTickets =
+        store.ticketsIssuedOnDate(_selectedDate, _selectedService);
+    final remainingTickets = (dailyTicketLimit - usedTickets).clamp(0, 16);
 
     return ListView(
       padding: const EdgeInsets.all(16),
@@ -676,20 +792,29 @@ class _BookingScreenState extends State<BookingScreen> {
             leading: const Icon(Icons.medical_services, color: ntcBlue),
             title: Text(serviceInfo.doctor),
             subtitle: Text(serviceInfo.office),
+            trailing: Chip(
+              label: Text(
+                '$_selectedService: $remainingTickets / $dailyTicketLimit left',
+              ),
+            ),
           ),
         ),
         OutlinedButton.icon(
           onPressed: _pickDate,
           icon: const Icon(Icons.calendar_month),
-          label: Text('Date: ${_formatDate(_selectedDate)}'),
+          label: Text(
+            'Date: ${_formatDate(_selectedDate)} (${_weekdayName(_selectedDate.weekday)})',
+          ),
         ),
         const SizedBox(height: 12),
         Text('Available times (30 minutes each)',
             style: Theme.of(context).textTheme.titleMedium),
         const SizedBox(height: 8),
         if (slots.isEmpty)
-          const Text(
-            'No times are available for this date. Try another clinic day.',
+          Text(
+            remainingTickets == 0
+                ? 'All 16 $_selectedService tickets for ${_formatDate(_selectedDate)} have been used. Please choose another date.'
+                : 'No times are available for this date. Try another clinic day.',
           )
         else
           Wrap(
@@ -711,7 +836,7 @@ class _BookingScreenState extends State<BookingScreen> {
         ),
         const SizedBox(height: 8),
         const Text(
-          'Clinic hours: 9:00 a.m.–4:00 p.m. Maximum 16 tickets per day.',
+          'Clinic hours: 9:00 a.m.–4:00 p.m. • 16 tickets per service daily (resets next day).',
         ),
       ],
     );
@@ -758,6 +883,7 @@ class StudentTicketsScreen extends StatelessWidget {
                           ticket.id,
                           AppointmentStatus.cancelled,
                         );
+                        _showAutoSnackBar(context, 'Ticket cancelled.');
                       },
                       child: const Text('Cancel ticket'),
                     ),
@@ -770,12 +896,36 @@ class StudentTicketsScreen extends StatelessWidget {
   }
 }
 
-class StaffDashboard extends StatelessWidget {
+class StaffDashboard extends StatefulWidget {
   const StaffDashboard({super.key});
+
+  @override
+  State<StaffDashboard> createState() => _StaffDashboardState();
+}
+
+class _StaffDashboardState extends State<StaffDashboard> {
+  DateTime _selectedDate = _dateOnly(DateTime.now());
+  String _serviceFilter = 'All';
+
+  Future<void> _pickDate() async {
+    final today = _dateOnly(DateTime.now());
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: _selectedDate,
+      firstDate: today.subtract(const Duration(days: 30)),
+      lastDate: today.add(const Duration(days: 30)),
+    );
+
+    if (picked != null) {
+      setState(() => _selectedDate = _dateOnly(picked));
+    }
+  }
 
   Future<void> _addTicket(BuildContext context) async {
     final nameController = TextEditingController();
     String selectedService = services.keys.first;
+    bool isWalkIn = true;
+    String? dialogError;
 
     final added = await showDialog<bool>(
       context: context,
@@ -783,35 +933,66 @@ class StaffDashboard extends StatelessWidget {
         return StatefulBuilder(
           builder: (context, setDialogState) {
             return AlertDialog(
-              title: const Text('Add a ticket'),
-              content: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  TextField(
-                    controller: nameController,
-                    decoration: const InputDecoration(
-                      labelText: 'Student name',
+              title: const Text('Add walk-in / manual ticket'),
+              content: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    TextField(
+                      controller: nameController,
+                      decoration: const InputDecoration(
+                        labelText: 'Student name',
+                        border: OutlineInputBorder(),
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 12),
-                  DropdownButtonFormField<String>(
-                    value: selectedService,
-                    decoration: const InputDecoration(
-                      labelText: 'Specialization',
+                    const SizedBox(height: 12),
+                    DropdownButtonFormField<String>(
+                      value: selectedService,
+                      decoration: const InputDecoration(
+                        labelText: 'Specialization',
+                        border: OutlineInputBorder(),
+                      ),
+                      items: services.keys
+                          .map((name) =>
+                              DropdownMenuItem(value: name, child: Text(name)))
+                          .toList(),
+                      onChanged: (value) {
+                        if (value != null) {
+                          setDialogState(() {
+                            selectedService = value;
+                            dialogError = null;
+                          });
+                        }
+                      },
                     ),
-                    items: services.keys
-                        .map((name) =>
-                            DropdownMenuItem(value: name, child: Text(name)))
-                        .toList(),
-                    onChanged: (value) {
-                      if (value != null) {
-                        setDialogState(() => selectedService = value);
-                      }
-                    },
-                  ),
-                  const SizedBox(height: 8),
-                  const Text('The next available slot will be assigned.'),
-                ],
+                    const SizedBox(height: 12),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Immediate Walk-in (No Appointment)'),
+                      subtitle: Text(
+                        isWalkIn
+                            ? 'Bypasses time slots & the 16-ticket cap.'
+                            : 'Assigns the next available 30-min slot.',
+                      ),
+                      value: isWalkIn,
+                      onChanged: (val) => setDialogState(() {
+                        isWalkIn = val;
+                        dialogError = null;
+                      }),
+                    ),
+                    if (dialogError != null) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        dialogError!,
+                        style: const TextStyle(
+                          color: Colors.red,
+                          fontSize: 13,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
               ),
               actions: [
                 TextButton(
@@ -823,12 +1004,11 @@ class StaffDashboard extends StatelessWidget {
                     final error = store.addStaffTicket(
                       studentName: nameController.text,
                       service: selectedService,
+                      immediateWalkIn: isWalkIn,
                     );
 
                     if (error != null) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(content: Text(error)),
-                      );
+                      setDialogState(() => dialogError = error);
                       return;
                     }
 
@@ -843,76 +1023,303 @@ class StaffDashboard extends StatelessWidget {
       },
     );
 
-    nameController.dispose();
-
-    if (added == true && context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Ticket added to the queue.')),
-      );
+    if (added == true && mounted) {
+      _showAutoSnackBar(this.context, 'Ticket added to the queue.');
     }
+
+    // Wait for the dialog closing animation to finish before disposing
+    Future.delayed(const Duration(milliseconds: 300), nameController.dispose);
   }
 
   @override
   Widget build(BuildContext context) {
-    final tickets = store.appointments.toList()
+    final genCheckupCount =
+        store.ticketsIssuedOnDate(_selectedDate, 'General Checkup');
+    final dentalCount = store.ticketsIssuedOnDate(_selectedDate, 'Dental');
+    final walkInCount = store.walkInsOnDate(_selectedDate);
+
+    // Active Queue only displays Pending or Confirmed tickets for the selected date
+    final activeTickets = store.appointments.where((t) {
+      final isSameDate = _sameDay(t.dateTime, _selectedDate);
+      final isActive = t.status == AppointmentStatus.pending ||
+          t.status == AppointmentStatus.confirmed;
+      final matchesService =
+          _serviceFilter == 'All' || t.service == _serviceFilter;
+      return isSameDate && isActive && matchesService;
+    }).toList()
       ..sort((a, b) => a.dateTime.compareTo(b.dateTime));
 
     return Column(
       children: [
         Padding(
-          padding: const EdgeInsets.all(12),
-          child: SizedBox(
-            width: double.infinity,
-            child: FilledButton.icon(
-              onPressed: () => _addTicket(context),
-              icon: const Icon(Icons.add),
-              label: const Text('Add ticket if a time is available'),
+          padding: const EdgeInsets.fromLTRB(12, 12, 12, 6),
+          child: Row(
+            children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _pickDate,
+                  icon: const Icon(Icons.calendar_today),
+                  label: Text('Date: ${_formatDate(_selectedDate)}'),
+                ),
+              ),
+              const SizedBox(width: 8),
+              FilledButton.icon(
+                onPressed: () => _addTicket(context),
+                icon: const Icon(Icons.person_add),
+                label: const Text('Add walk-in'),
+              ),
+            ],
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Card(
+            color: Colors.blue.shade50,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 12),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceAround,
+                children: [
+                  _StatBadge(
+                    label: 'Gen. Checkup',
+                    value: '$genCheckupCount / $dailyTicketLimit',
+                  ),
+                  _StatBadge(
+                    label: 'Dental',
+                    value: '$dentalCount / $dailyTicketLimit',
+                  ),
+                  _StatBadge(
+                    label: 'Walk-ins',
+                    value: '$walkInCount',
+                  ),
+                ],
+              ),
             ),
           ),
         ),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+          child: Row(
+            children: ['All', ...services.keys].map((filter) {
+              return Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: FilterChip(
+                  label: Text(filter),
+                  selected: _serviceFilter == filter,
+                  onSelected: (_) => setState(() => _serviceFilter = filter),
+                ),
+              );
+            }).toList(),
+          ),
+        ),
         Expanded(
-          child: tickets.isEmpty
-              ? const Center(child: Text('No tickets have been booked.'))
+          child: activeTickets.isEmpty
+              ? Center(
+                  child: Text(
+                    'No active tickets in queue for ${_formatDate(_selectedDate)}.',
+                  ),
+                )
               : ListView.builder(
                   padding: const EdgeInsets.symmetric(horizontal: 12),
-                  itemCount: tickets.length,
+                  itemCount: activeTickets.length,
                   itemBuilder: (context, index) {
-                    final ticket = tickets[index];
-                    final canUpdate =
-                        ticket.status == AppointmentStatus.pending ||
-                            ticket.status == AppointmentStatus.confirmed;
-
+                    final ticket = activeTickets[index];
                     return TicketCard(
                       ticket: ticket,
                       showStudentDetails: true,
-                      actions: canUpdate
-                          ? [
-                              TextButton(
-                                onPressed: () => store.updateStatus(
-                                  ticket.id,
-                                  AppointmentStatus.completed,
-                                ),
-                                child: const Text('Complete'),
-                              ),
-                              TextButton(
-                                onPressed: () => store.updateStatus(
-                                  ticket.id,
-                                  AppointmentStatus.noShow,
-                                ),
-                                child: const Text('Did not show'),
-                              ),
-                              TextButton(
-                                onPressed: () => store.updateStatus(
-                                  ticket.id,
-                                  AppointmentStatus.cancelled,
-                                ),
-                                child: const Text('Cancel'),
-                              ),
-                            ]
-                          : const [],
+                      actions: [
+                        TextButton(
+                          onPressed: () {
+                            store.updateStatus(
+                              ticket.id,
+                              AppointmentStatus.completed,
+                            );
+                            _showAutoSnackBar(
+                              context,
+                              'Ticket ${ticket.displayTicket} marked Completed.',
+                            );
+                          },
+                          child: const Text('Complete'),
+                        ),
+                        TextButton(
+                          onPressed: () {
+                            store.updateStatus(
+                              ticket.id,
+                              AppointmentStatus.noShow,
+                            );
+                            _showAutoSnackBar(
+                              context,
+                              'Ticket ${ticket.displayTicket} moved to History (Did not show).',
+                            );
+                          },
+                          child: const Text('Did not show'),
+                        ),
+                        TextButton(
+                          onPressed: () {
+                            store.updateStatus(
+                              ticket.id,
+                              AppointmentStatus.cancelled,
+                            );
+                            _showAutoSnackBar(
+                              context,
+                              'Ticket ${ticket.displayTicket} cancelled.',
+                            );
+                          },
+                          child: const Text('Cancel'),
+                        ),
+                      ],
                     );
                   },
                 ),
+        ),
+      ],
+    );
+  }
+}
+
+class StaffHistoryScreen extends StatefulWidget {
+  const StaffHistoryScreen({super.key});
+
+  @override
+  State<StaffHistoryScreen> createState() => _StaffHistoryScreenState();
+}
+
+class _StaffHistoryScreenState extends State<StaffHistoryScreen> {
+  DateTime _selectedDate = _dateOnly(DateTime.now());
+  String _serviceFilter = 'All';
+
+  Future<void> _pickDate() async {
+    final today = _dateOnly(DateTime.now());
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: _selectedDate,
+      firstDate: today.subtract(const Duration(days: 60)),
+      lastDate: today.add(const Duration(days: 30)),
+    );
+
+    if (picked != null) {
+      setState(() => _selectedDate = _dateOnly(picked));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final allOnDate = store.appointments
+        .where((t) => _sameDay(t.dateTime, _selectedDate))
+        .toList();
+
+    final genCheckupTotal =
+        allOnDate.where((t) => t.service == 'General Checkup').length;
+    final dentalTotal = allOnDate.where((t) => t.service == 'Dental').length;
+
+    // History shows Completed, Did Not Show, and Cancelled tickets for the selected date
+    final historyTickets = allOnDate.where((t) {
+      final isDone = t.status == AppointmentStatus.completed ||
+          t.status == AppointmentStatus.noShow ||
+          t.status == AppointmentStatus.cancelled;
+      final matchesService =
+          _serviceFilter == 'All' || t.service == _serviceFilter;
+      return isDone && matchesService;
+    }).toList()
+      ..sort((a, b) => a.dateTime.compareTo(b.dateTime));
+
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 12, 12, 6),
+          child: SizedBox(
+            width: double.infinity,
+            child: OutlinedButton.icon(
+              onPressed: _pickDate,
+              icon: const Icon(Icons.calendar_month),
+              label: Text('Select Date: ${_formatDate(_selectedDate)}'),
+            ),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Card(
+            color: Colors.grey.shade100,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 12),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceAround,
+                children: [
+                  _StatBadge(
+                    label: 'Gen. Checkup Appointed',
+                    value: '$genCheckupTotal',
+                  ),
+                  _StatBadge(
+                    label: 'Dental Appointed',
+                    value: '$dentalTotal',
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+          child: Row(
+            children: ['All', ...services.keys].map((filter) {
+              return Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: FilterChip(
+                  label: Text(filter),
+                  selected: _serviceFilter == filter,
+                  onSelected: (_) => setState(() => _serviceFilter = filter),
+                ),
+              );
+            }).toList(),
+          ),
+        ),
+        Expanded(
+          child: historyTickets.isEmpty
+              ? Center(
+                  child: Text(
+                    'No completed or missed tickets recorded for ${_formatDate(_selectedDate)}.',
+                  ),
+                )
+              : ListView.builder(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  itemCount: historyTickets.length,
+                  itemBuilder: (context, index) {
+                    return TicketCard(
+                      ticket: historyTickets[index],
+                      showStudentDetails: true,
+                      actions: const [],
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
+}
+
+class _StatBadge extends StatelessWidget {
+  const _StatBadge({required this.label, required this.value});
+
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          value,
+          style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                color: ntcBlue,
+                fontWeight: FontWeight.bold,
+              ),
+        ),
+        Text(
+          label,
+          style: Theme.of(context).textTheme.bodySmall,
         ),
       ],
     );
@@ -965,7 +1372,9 @@ class StaffScheduleScreen extends StatelessWidget {
         }),
         const Padding(
           padding: EdgeInsets.all(12),
-          child: Text('Maximum 16 tickets per clinic day.'),
+          child: Text(
+            'Maximum 16 tickets per service per clinic day (resets automatically the next day).',
+          ),
         ),
       ],
     );
@@ -987,6 +1396,7 @@ class TicketCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final serviceInfo = services[ticket.service]!;
+    final ticketColor = ticket.isWalkIn ? Colors.deepOrange : ntcBlue;
 
     return _HoverCard(
       child: Padding(
@@ -994,15 +1404,17 @@ class TicketCard extends StatelessWidget {
         child: Column(
           children: [
             Text(
-              'TICKET ${ticket.ticketNumber}',
+              ticket.isWalkIn
+                  ? 'WALK-IN TICKET ${ticket.displayTicket}'
+                  : 'TICKET ${ticket.displayTicket}',
               textAlign: TextAlign.center,
               style: Theme.of(context).textTheme.labelLarge,
             ),
             Text(
-              '${ticket.ticketNumber}',
+              ticket.displayTicket,
               textAlign: TextAlign.center,
               style: Theme.of(context).textTheme.displayMedium?.copyWith(
-                    color: ntcBlue,
+                    color: ticketColor,
                     fontWeight: FontWeight.bold,
                   ),
             ),
@@ -1051,35 +1463,18 @@ class _HoverCard extends StatefulWidget {
 }
 
 class _HoverCardState extends State<_HoverCard> {
-  bool _hovering = false;
+  bool _hovered = false;
 
   @override
   Widget build(BuildContext context) {
     return MouseRegion(
-      onEnter: (_) => setState(() => _hovering = true),
-      onExit: (_) => setState(() => _hovering = false),
-      child: AnimatedScale(
-        scale: _hovering ? 1.015 : 1,
-        duration: const Duration(milliseconds: 160),
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 160),
-          margin: const EdgeInsets.symmetric(vertical: 6),
-          decoration: BoxDecoration(
-            color: _hovering ? const Color(0xFFEAF3FF) : Colors.white,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(
-              color: _hovering ? ntcBlue : Colors.black12,
-            ),
-            boxShadow: _hovering
-                ? const [
-                    BoxShadow(
-                      color: Colors.black12,
-                      blurRadius: 10,
-                      offset: Offset(0, 4),
-                    ),
-                  ]
-                : const [],
-          ),
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 180),
+        margin: const EdgeInsets.symmetric(vertical: 6),
+        child: Card(
+          elevation: _hovered ? 8 : 2,
           child: widget.child,
         ),
       ),
